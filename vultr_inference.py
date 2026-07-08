@@ -35,9 +35,11 @@ def vultr_llm(model_id: str, temperature: float = 0.3) -> "GeneralLlm":
     if not api_key:
         raise ValueError(f"{VULTR_API_KEY_ENV} is not set.")
 
+    # LiteLLM routes custom OpenAI-compatible hosts via hosted_vllm/ + base_url.
     return GeneralLlm(
-        model=f"openai/{model_id}",
-        api_base=VULTR_API_BASE,
+        model=f"hosted_vllm/{model_id}",
+        base_url=VULTR_API_BASE,
         api_key=api_key,
         temperature=temperature,
+        timeout=120,
     )

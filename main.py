@@ -49,8 +49,6 @@ from vultr_inference import (
     VULTR_API_KEY_ENV,
     VULTR_MODEL_PARSER,
     VULTR_MODEL_PRIMARY,
-    VULTR_MODEL_RESEARCH,
-    VULTR_MODEL_RESEARCH_ALT,
     VULTR_MODEL_SECONDARY,
     get_vultr_api_key,
     vultr_llm,
@@ -374,17 +372,15 @@ logger = logging.getLogger("samcodes")
 # Bot Class
 # ============================================================
 class samcodes(ForecastBot):
-    _max_concurrent_questions = 5
+    _max_concurrent_questions = 2
     _concurrency_limiter = asyncio.Semaphore(_max_concurrent_questions)
+    _vultr_llm_limiter = asyncio.Semaphore(2)
     _structure_output_validation_samples = 2
 
     def _llm_config_defaults(self) -> Dict[str, str | GeneralLlm | None]:
         return {
             "default": vultr_llm(VULTR_MODEL_PRIMARY, temperature=0.3),
             "summarizer": vultr_llm(VULTR_MODEL_PARSER, temperature=0.3),
-            "researcher": vultr_llm(VULTR_MODEL_RESEARCH, temperature=0.1),
-            "researcher_search": vultr_llm(VULTR_MODEL_RESEARCH, temperature=0.1),
-            "researcher_reasoning": vultr_llm(VULTR_MODEL_RESEARCH_ALT, temperature=0.2),
             "forecaster_gpt": vultr_llm(VULTR_MODEL_PRIMARY, temperature=0.3),
             "forecaster_claude": vultr_llm(VULTR_MODEL_SECONDARY, temperature=0.3),
             "parser": vultr_llm(VULTR_MODEL_PARSER, temperature=0.3),
@@ -479,67 +475,15 @@ class samcodes(ForecastBot):
                     logger.error(f"Tavily research failed: {e}")
                     return f"[Tavily error: {str(e)}]"
 
-            async def get_vultr_research_summary() -> str:
-                try:
-                    prompt = clean_indents(f"""
-                        You are a research assistant synthesizing evidence for forecasting.
-                        Summarize the most relevant recent findings for the following query:
-                        {query}
-
-                        Provide the most relevant recent findings, include short evidence snippets,
-                        and cite any sources or URLs when available.
-                    """)
-                    result = await self._invoke_llm("researcher", prompt)
-                    return result.strip() or "[Vultr research summary returned no content]"
-                except Exception as e:
-                    logger.error(f"Vultr research summary failed: {e}")
-                    return f"[Vultr research summary error: {str(e)}]"
-
-            async def get_vultr_search_summary() -> str:
-                try:
-                    prompt = clean_indents(f"""
-                        You are a web research assistant.
-                        Summarize the most relevant and recent information about this query:
-                        {query}
-
-                        Provide a concise summary of findings and point to any useful evidence.
-                    """)
-                    result = await self._invoke_llm("researcher_search", prompt)
-                    return result.strip() or "[Vultr search summary returned no content]"
-                except Exception as e:
-                    logger.error(f"Vultr search summary failed: {e}")
-                    return f"[Vultr search summary error: {str(e)}]"
-
-            async def get_vultr_reasoning_summary() -> str:
-                try:
-                    prompt = clean_indents(f"""
-                        You are a reasoning-focused research assistant.
-                        Analyze the following query and return a high-quality reasoning summary:
-                        {query}
-
-                        Include relevant evidence, key points, and any useful interpretations.
-                    """)
-                    result = await self._invoke_llm("researcher_reasoning", prompt)
-                    return result.strip() or "[Vultr reasoning summary returned no content]"
-                except Exception as e:
-                    logger.error(f"Vultr reasoning summary failed: {e}")
-                    return f"[Vultr reasoning summary error: {str(e)}]"
-
-            asknews_summary, tavily_summary, vultr_research_summary, vultr_search_summary, vultr_reasoning_summary = await asyncio.gather(
+            asknews_summary, tavily_summary = await asyncio.gather(
                 get_asknews_summary(),
                 get_tavily_summary(),
-                get_vultr_research_summary(),
-                get_vultr_search_summary(),
-                get_vultr_reasoning_summary(),
             )
 
             return (
                 f"{financial_data}"
                 f"--- LIVE NEWS (as of {today_str}) ---\n{asknews_summary}\n\n"
-                f"--- WEB SEARCH SNIPPETS (TAVILY) ---\n{tavily_summary}\n\n"
-                f"--- VULTR RESEARCH ({VULTR_MODEL_RESEARCH}) ---\n{vultr_research_summary}\n\n"
-                f"--- VULTR SEARCH ({VULTR_MODEL_RESEARCH}) ---\n{vultr_search_summary}\n\n"
-                f"--- VULTR REASONING ({VULTR_MODEL_RESEARCH_ALT}) ---\n{vultr_reasoning_summary}\n"
+                f"--- WEB SEARCH SNIPPETS (TAVILY) ---\n{tavily_summary}\n"
             )
 
     # -----------------------------
@@ -548,16 +492,17 @@ class samcodes(ForecastBot):
     async def _invoke_llm(self, model_name: str, prompt: str) -> str:
         llm = self.get_llm(model_name, "llm")
         last_exc = None
-        for attempt in range(1, 4):
-            try:
-                return await llm.invoke(prompt)
-            except Exception as exc:
-                last_exc = exc
-                if attempt >= 3:
-                    logger.error(f"[LLM fail] {model_name} attempt {attempt}: {exc}")
-                    break
-                logger.warning(f"[LLM retry] {model_name} attempt {attempt}: {exc}")
-                await asyncio.sleep(0.5 * attempt)
+        async with self._vultr_llm_limiter:
+            for attempt in range(1, 4):
+                try:
+                    return await llm.invoke(prompt)
+                except Exception as exc:
+                    last_exc = exc
+                    if attempt >= 3:
+                        logger.error(f"[LLM fail] {model_name} attempt {attempt}: {exc}")
+                        break
+                    logger.warning(f"[LLM retry] {model_name} attempt {attempt}: {exc}")
+                    await asyncio.sleep(1.0 * attempt)
         # [Retry] recover transient Vultr inference errors.
         raise last_exc if last_exc is not None else RuntimeError("LLM invocation failed")
 
@@ -1001,7 +946,7 @@ if __name__ == "__main__":
 
     bot = samcodes(
         research_reports_per_question=1,
-        predictions_per_research_report=2,
+        predictions_per_research_report=1,
         publish_reports_to_metaculus=True,
         skip_previously_forecasted_questions=False,
         extremize_enabled=bool(args.extremize),

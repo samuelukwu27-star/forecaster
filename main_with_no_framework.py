@@ -138,19 +138,28 @@ async def call_llm(prompt: str, model: str, temperature: float = 0.3) -> str:
     client = AsyncOpenAI(base_url=VULTR_API_BASE, api_key=VULTR_INFERENCE_API_KEY)
 
     async with llm_rate_limiter:
-        try:
-            response = await client.chat.completions.create(
-                model=model,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=temperature, stream=False,
-            )
-            answer = response.choices[0].message.content
-            if answer is None:
-                raise ValueError("No answer returned from LLM")
-            return answer
-        except Exception as e:
-            logger.error(f"[Vultr Inference] Error calling LLM ({model}): {e}")
-            raise
+        last_exc = None
+        for attempt in range(1, 4):
+            try:
+                response = await client.chat.completions.create(
+                    model=model,
+                    messages=[{"role": "user", "content": prompt}],
+                    temperature=temperature,
+                    stream=False,
+                    timeout=120,
+                )
+                answer = response.choices[0].message.content
+                if answer is None:
+                    raise ValueError("No answer returned from LLM")
+                return answer
+            except Exception as e:
+                last_exc = e
+                if attempt >= 3:
+                    logger.error(f"[Vultr Inference] Error calling LLM ({model}): {e}")
+                    raise
+                logger.warning(f"[Vultr Inference] Retry {attempt} for {model}: {e}")
+                await asyncio.sleep(1.0 * attempt)
+        raise last_exc if last_exc is not None else RuntimeError("LLM invocation failed")
 
 
 def call_newsapi(question: str) -> str:

@@ -115,36 +115,54 @@ def sync_asknews_search(query: str, max_articles: int = 5) -> List[Any]:
             response = client.news.search_news(
                 query=query,
                 n_articles=max_articles,
-                return_type="news",
+                return_type="both",
                 method="kw",
-                return_story_text=True,
+                strategy="latest news",
             )
+            if hasattr(response, "as_dicts") and response.as_dicts:
+                return list(response.as_dicts)
             if hasattr(response, "news"):
                 return response.news
             data = getattr(response, "data", response if isinstance(response, dict) else {})
             return data.get("news", []) if isinstance(data, dict) else []
+        except TypeError:
+            # Older asknews-sdk signatures may not accept strategy=...
+            try:
+                response = client.news.search_news(
+                    query=query,
+                    n_articles=max_articles,
+                    return_type="both",
+                    method="kw",
+                )
+                if hasattr(response, "as_dicts") and response.as_dicts:
+                    return list(response.as_dicts)
+            except Exception as exc:
+                logger.error(f"AskNews SDK search error: {exc}")
+                return []
         except Exception as exc:
             logger.error(f"AskNews SDK search error: {exc}")
             return []
 
     headers = {"Authorization": f"Bearer {client['token']}"}
     params = {
-        "q": query,
+        "query": query,
         "n_articles": max_articles,
-        "sort": "relevance",
-        "return_type": "news",
-        "use_neural_search": "false",
-        "return_story_text": "true",
+        "return_type": "both",
+        "method": "kw",
     }
     try:
         resp = requests.get(
-            "https://api.asknews.app/v1/news",
+            "https://api.asknews.app/v1/news/search",
             headers=headers,
             params=params,
             timeout=15,
         )
         resp.raise_for_status()
-        return resp.json().get("data", resp.json()).get("news", [])
+        payload = resp.json()
+        data = payload.get("data", payload)
+        if isinstance(data, dict):
+            return data.get("as_dicts") or data.get("news") or []
+        return []
     except Exception as exc:
         logger.error(f"AskNews HTTP search error: {exc}")
         return []
@@ -156,11 +174,11 @@ def format_asknews_stories(stories: List[Any], max_stories: int = 5) -> str:
     snippets: List[str] = []
     for i, story in enumerate(stories[:max_stories]):
         if isinstance(story, dict):
-            title = story.get("title", "Untitled")
-            text = (story.get("text") or "")[:700]
+            title = story.get("eng_title") or story.get("title", "Untitled")
+            text = (story.get("summary") or story.get("text") or "")[:700]
         else:
-            title = getattr(story, "title", "Untitled")
-            text = (getattr(story, "text", "") or "")[:700]
+            title = getattr(story, "eng_title", None) or getattr(story, "title", "Untitled")
+            text = (getattr(story, "summary", None) or getattr(story, "text", "") or "")[:700]
         snippets.append(f"[A{i + 1}] {title}: {textwrap.shorten(text, width=260, placeholder='…')}")
     return "\n".join(snippets)
 
