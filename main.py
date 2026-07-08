@@ -9,15 +9,6 @@ from datetime import datetime
 from typing import List, Union, Dict, Any, Optional, Tuple
 
 # -----------------------------
-# Optional: Tavily (REQUIRED at runtime)
-# -----------------------------
-try:
-    from tavily import TavilyClient
-    TAVILY_AVAILABLE = True
-except ImportError:
-    TAVILY_AVAILABLE = False
-
-# -----------------------------
 # Optional: yfinance (for Market Pulse)
 # -----------------------------
 try:
@@ -29,12 +20,13 @@ except ImportError:
 # -----------------------------
 # AskNews integration (optional but supported)
 # -----------------------------
-try:
-    from asknews_sdk import AskNewsSDK
-    ASKNEWS_SDK_AVAILABLE = True
-except ImportError:
-    ASKNEWS_SDK_AVAILABLE = False
-    import requests  # type: ignore
+from research_sources import (
+    asknews_enabled,
+    format_asknews_stories,
+    sync_asknews_search,
+    sync_tavily_search,
+    tavily_configured,
+)
 
 from forecasting_tools import (
     BinaryQuestion,
@@ -50,6 +42,18 @@ from forecasting_tools import (
     ReasonedPrediction,
     clean_indents,
     structure_output,
+)
+from forecasting_tools.ai_models.general_llm import GeneralLlm
+
+from vultr_inference import (
+    VULTR_API_KEY_ENV,
+    VULTR_MODEL_PARSER,
+    VULTR_MODEL_PRIMARY,
+    VULTR_MODEL_RESEARCH,
+    VULTR_MODEL_RESEARCH_ALT,
+    VULTR_MODEL_SECONDARY,
+    get_vultr_api_key,
+    vultr_llm,
 )
 
 # ============================================================
@@ -298,9 +302,6 @@ def minibench_extremize_binary(
 
     return result, k, "+".join(triggers)
 
-# ============================================================
-# TAVILY / ASKNEWS / YFINANCE HELPERS
-# ============================================================
 def build_asknews_query(question: MetaculusQuestion, max_chars: int = 397) -> str:
     q = (question.question_text or "").strip()
     bg = (question.background_info or "").strip()
@@ -329,37 +330,6 @@ def build_asknews_query(question: MetaculusQuestion, max_chars: int = 397) -> st
         if len(combo) <= max_chars: return combo
 
     return textwrap.shorten(q, width=max_chars, placeholder="…")
-
-def _get_tavily_client() -> "TavilyClient":
-    if not TAVILY_AVAILABLE:
-        raise RuntimeError("Tavily is not installed. pip install tavily")
-    api_key = os.getenv("TAVILY_API_KEY")
-    if not api_key:
-        raise RuntimeError("TAVILY_API_KEY is required.")
-    return TavilyClient(api_key=api_key)
-
-def _sync_tavily_search(query: str, max_results: int = 5) -> List[str]:
-    client = _get_tavily_client()
-    try:
-        response = client.search(
-            query=query,
-            search_depth="advanced",
-            include_answer=False,
-            max_results=max_results,
-            include_raw_content=False,
-        )
-        results = response.get("results", [])
-        snippets = []
-        for i, res in enumerate(results[:max_results]):
-            title = res.get("title", "Untitled")
-            content = (res.get("content", "") or "")[:600]
-            url = res.get("url", "")
-            snippet = f"[T{i+1}] {title}: {textwrap.shorten(content, width=260, placeholder='…')}" + (f" ({url})" if url else "")
-            snippets.append(snippet)
-        return snippets
-    except Exception as e:
-        logger.error(f"Tavily search error: {e}")
-        return []
 
 def _fetch_yfinance_data_sync(ticker: str) -> str:
     if not YFINANCE_AVAILABLE:
@@ -400,10 +370,6 @@ logging.basicConfig(
 )
 logger = logging.getLogger("samcodes")
 
-ASKNEWS_CLIENT_ID = os.getenv("ASKNEWS_CLIENT_ID")
-ASKNEWS_CLIENT_SECRET = os.getenv("ASKNEWS_CLIENT_SECRET")
-ASKNEWS_ENABLED = bool(ASKNEWS_CLIENT_ID and ASKNEWS_CLIENT_SECRET)
-
 # ============================================================
 # Bot Class
 # ============================================================
@@ -412,17 +378,17 @@ class samcodes(ForecastBot):
     _concurrency_limiter = asyncio.Semaphore(_max_concurrent_questions)
     _structure_output_validation_samples = 2
 
-    def _llm_config_defaults(self) -> Dict[str, str]:
-        defaults = super()._llm_config_defaults()
-        defaults.update({
-            "researcher": "openrouter/openai/gpt-oss-120b",
-            "researcher_search": "openrouter/openrouter/openai/gpt-oss-120b:online",
-            "researcher_reasoning": "openrouter/openai/gpt-oss-120b:online",
-            "forecaster_gpt": "openrouter/free",
-            "forecaster_claude": "openrouter/openrouter/openai/gpt-oss-120b",
-            "parser": "openrouter/openai/gpt-oss-120b",
-        })
-        return defaults
+    def _llm_config_defaults(self) -> Dict[str, str | GeneralLlm | None]:
+        return {
+            "default": vultr_llm(VULTR_MODEL_PRIMARY, temperature=0.3),
+            "summarizer": vultr_llm(VULTR_MODEL_PARSER, temperature=0.3),
+            "researcher": vultr_llm(VULTR_MODEL_RESEARCH, temperature=0.1),
+            "researcher_search": vultr_llm(VULTR_MODEL_RESEARCH, temperature=0.1),
+            "researcher_reasoning": vultr_llm(VULTR_MODEL_RESEARCH_ALT, temperature=0.2),
+            "forecaster_gpt": vultr_llm(VULTR_MODEL_PRIMARY, temperature=0.3),
+            "forecaster_claude": vultr_llm(VULTR_MODEL_SECONDARY, temperature=0.3),
+            "parser": vultr_llm(VULTR_MODEL_PARSER, temperature=0.3),
+        }
 
     def __init__(
         self,
@@ -435,7 +401,6 @@ class samcodes(ForecastBot):
         **kwargs
     ):
         super().__init__(*args, **kwargs)
-        self._asknews_client = None
         self.extremize_enabled = bool(extremize_enabled)
         self.extremize_k_binary = float(extremize_k_binary)
         self.extremize_k_mc = float(extremize_k_mc)
@@ -447,8 +412,8 @@ class samcodes(ForecastBot):
         self._active_tournament: str = ""
 
         logger.info(
-            f"Initialized samcodes (AskNews={ASKNEWS_ENABLED}, yfinance={YFINANCE_AVAILABLE}, "
-            f"fat_tails={self.fat_tails_enabled} factor={self.tail_fatten_factor})"
+            f"Initialized samcodes (AskNews={asknews_enabled()}, Tavily={tavily_configured()}, "
+            f"yfinance={YFINANCE_AVAILABLE}, fat_tails={self.fat_tails_enabled} factor={self.tail_fatten_factor})"
         )
 
         self._drop_counts: Dict[str, int] = {}
@@ -465,55 +430,6 @@ class samcodes(ForecastBot):
         d = self._drop_counts_by_model.get(model_tag, {})
         d[reason] = d.get(reason, 0) + 1
         self._drop_counts_by_model[model_tag] = d
-
-    # -----------------------------
-    # AskNews Client
-    # -----------------------------
-    def _get_asknews_client(self):
-        if self._asknews_client is not None: return self._asknews_client
-        if not ASKNEWS_ENABLED:
-            self._asknews_client = None
-            return None
-
-        if ASKNEWS_SDK_AVAILABLE:
-            self._asknews_client = AskNewsSDK(
-                client_id=ASKNEWS_CLIENT_ID, client_secret=ASKNEWS_CLIENT_SECRET, scopes=["news"],
-            )
-        else:
-            auth_url = "https://api.asknews.app/v1/oauth/token"
-            data = {"grant_type": "client_credentials", "client_id": ASKNEWS_CLIENT_ID, "client_secret": ASKNEWS_CLIENT_SECRET, "scope": "news"}
-            try:
-                resp = requests.post(auth_url, data=data, timeout=10)
-                resp.raise_for_status()
-                self._asknews_client = {"token": resp.json()["access_token"]}
-            except Exception as e:
-                logger.error(f"AskNews Auth error: {e}")
-                self._asknews_client = None
-        return self._asknews_client
-
-    def _sync_asknews_search(self, query: str) -> List[Any]:
-        client = self._get_asknews_client()
-        if client is None: return []
-
-        if ASKNEWS_SDK_AVAILABLE:
-            try:
-                response = client.news.search_news(query=query, n_articles=5, return_type="news", method="kw", return_story_text=True)
-                if hasattr(response, "news"): return response.news
-                data = getattr(response, "data", response if isinstance(response, dict) else {})
-                return data.get("news", []) if isinstance(data, dict) else []
-            except Exception as e:
-                logger.error(f"AskNews SDK search error: {e}")
-                return []
-        else:
-            headers = {"Authorization": f"Bearer {client['token']}"}
-            params = {"q": query, "n_articles": 5, "sort": "relevance", "return_type": "news", "use_neural_search": "false", "return_story_text": "true"}
-            try:
-                resp = requests.get("https://api.asknews.app/v1/news", headers=headers, params=params, timeout=15)
-                resp.raise_for_status()
-                return resp.json().get("data", resp.json()).get("news", [])
-            except Exception as e:
-                logger.error(f"AskNews HTTP search error: {e}")
-                return []
 
     # -----------------------------
     # Research Pipeline + Ticker Extractor
@@ -542,68 +458,59 @@ class samcodes(ForecastBot):
                     logger.warning(f"Ticker extraction failed: {e}")
 
             async def get_asknews_summary() -> str:
-                if not ASKNEWS_ENABLED:
+                if not asknews_enabled():
                     return "[AskNews disabled]"
                 try:
                     loop = asyncio.get_running_loop()
-                    stories = await loop.run_in_executor(None, self._sync_asknews_search, query)
-                    if not stories:
-                        return "[AskNews: No recent stories found]"
-                    snippets = []
-                    for i, story in enumerate(stories[:5]):
-                        if isinstance(story, dict):
-                            title = story.get("title", "Untitled")
-                            text = (story.get("text") or "")[:700]
-                        else:
-                            title = getattr(story, "title", "Untitled")
-                            text = (getattr(story, "text", "") or "")[:700]
-                        snippets.append(f"[A{i+1}] {title}: {textwrap.shorten(text, width=260, placeholder='…')}")
-                    return "\n".join(snippets)
+                    stories = await loop.run_in_executor(None, sync_asknews_search, query)
+                    return format_asknews_stories(stories)
                 except Exception as e:
                     logger.error(f"AskNews research failed: {e}")
                     return f"[AskNews error: {str(e)}]"
 
             async def get_tavily_summary() -> str:
+                if not tavily_configured():
+                    return "[Tavily disabled]"
                 try:
                     loop = asyncio.get_running_loop()
-                    tavily_snippets = await loop.run_in_executor(None, _sync_tavily_search, query)
+                    tavily_snippets = await loop.run_in_executor(None, sync_tavily_search, query)
                     return "\n".join(tavily_snippets) if tavily_snippets else "[Tavily: No results found]"
                 except Exception as e:
                     logger.error(f"Tavily research failed: {e}")
                     return f"[Tavily error: {str(e)}]"
 
-            async def get_openrouter_gpt55_search() -> str:
+            async def get_vultr_research_summary() -> str:
                 try:
                     prompt = clean_indents(f"""
-                        You are an online research assistant with access to OpenRouter GPT-5.5.
-                        Perform a concise, up-to-date search summary for the following query:
+                        You are a research assistant synthesizing evidence for forecasting.
+                        Summarize the most relevant recent findings for the following query:
                         {query}
 
                         Provide the most relevant recent findings, include short evidence snippets,
                         and cite any sources or URLs when available.
                     """)
                     result = await self._invoke_llm("researcher", prompt)
-                    return result.strip() or "[OpenRouter GPT-5.5 search returned no content]"
+                    return result.strip() or "[Vultr research summary returned no content]"
                 except Exception as e:
-                    logger.error(f"OpenRouter GPT-5.5 research failed: {e}")
-                    return f"[OpenRouter GPT-5.5 error: {str(e)}]"
+                    logger.error(f"Vultr research summary failed: {e}")
+                    return f"[Vultr research summary error: {str(e)}]"
 
-            async def get_sonar_pro_search() -> str:
+            async def get_vultr_search_summary() -> str:
                 try:
                     prompt = clean_indents(f"""
                         You are a web research assistant.
-                        Search for the most relevant and recent information about this query:
+                        Summarize the most relevant and recent information about this query:
                         {query}
 
                         Provide a concise summary of findings and point to any useful evidence.
                     """)
                     result = await self._invoke_llm("researcher_search", prompt)
-                    return result.strip() or "[Sonar Pro Search returned no content]"
+                    return result.strip() or "[Vultr search summary returned no content]"
                 except Exception as e:
-                    logger.error(f"Sonar Pro Search failed: {e}")
-                    return f"[Sonar Pro Search error: {str(e)}]"
+                    logger.error(f"Vultr search summary failed: {e}")
+                    return f"[Vultr search summary error: {str(e)}]"
 
-            async def get_sonar_reasoning_pro() -> str:
+            async def get_vultr_reasoning_summary() -> str:
                 try:
                     prompt = clean_indents(f"""
                         You are a reasoning-focused research assistant.
@@ -613,26 +520,26 @@ class samcodes(ForecastBot):
                         Include relevant evidence, key points, and any useful interpretations.
                     """)
                     result = await self._invoke_llm("researcher_reasoning", prompt)
-                    return result.strip() or "[Sonar Reasoning Pro returned no content]"
+                    return result.strip() or "[Vultr reasoning summary returned no content]"
                 except Exception as e:
-                    logger.error(f"Sonar Reasoning Pro failed: {e}")
-                    return f"[Sonar Reasoning Pro error: {str(e)}]"
+                    logger.error(f"Vultr reasoning summary failed: {e}")
+                    return f"[Vultr reasoning summary error: {str(e)}]"
 
-            asknews_summary, tavily_summary, openrouter_summary, sonar_search_summary, sonar_reasoning_summary = await asyncio.gather(
+            asknews_summary, tavily_summary, vultr_research_summary, vultr_search_summary, vultr_reasoning_summary = await asyncio.gather(
                 get_asknews_summary(),
                 get_tavily_summary(),
-                get_openrouter_gpt55_search(),
-                get_sonar_pro_search(),
-                get_sonar_reasoning_pro(),
+                get_vultr_research_summary(),
+                get_vultr_search_summary(),
+                get_vultr_reasoning_summary(),
             )
 
             return (
                 f"{financial_data}"
                 f"--- LIVE NEWS (as of {today_str}) ---\n{asknews_summary}\n\n"
                 f"--- WEB SEARCH SNIPPETS (TAVILY) ---\n{tavily_summary}\n\n"
-                f"--- OPENROUTER GPT-5.5 SEARCH ---\n{openrouter_summary}\n\n"
-                f"--- SONAR PRO SEARCH ---\n{sonar_search_summary}\n\n"
-                f"--- SONAR REASONING PRO ---\n{sonar_reasoning_summary}\n"
+                f"--- VULTR RESEARCH ({VULTR_MODEL_RESEARCH}) ---\n{vultr_research_summary}\n\n"
+                f"--- VULTR SEARCH ({VULTR_MODEL_RESEARCH}) ---\n{vultr_search_summary}\n\n"
+                f"--- VULTR REASONING ({VULTR_MODEL_RESEARCH_ALT}) ---\n{vultr_reasoning_summary}\n"
             )
 
     # -----------------------------
@@ -651,7 +558,7 @@ class samcodes(ForecastBot):
                     break
                 logger.warning(f"[LLM retry] {model_name} attempt {attempt}: {exc}")
                 await asyncio.sleep(0.5 * attempt)
-        # [Retry] recover transient OpenRouter errors. I think this is right because temporary API timeouts are common.
+        # [Retry] recover transient Vultr inference errors.
         raise last_exc if last_exc is not None else RuntimeError("LLM invocation failed")
 
     async def _invoke_with_format_retry(self, model_name: str, prompt: str, format_spec: str) -> str:
@@ -1089,8 +996,8 @@ if __name__ == "__main__":
 
     args = parser.parse_args()
 
-    if not os.getenv("OPENROUTER_API_KEY"): raise SystemExit("❌ OPENROUTER_API_KEY is required")
-    if not TAVILY_AVAILABLE or not os.getenv("TAVILY_API_KEY"): raise SystemExit("❌ Tavily package/key required")
+    if not get_vultr_api_key(): raise SystemExit(f"❌ {VULTR_API_KEY_ENV} is required")
+    if not tavily_configured(): raise SystemExit("❌ Tavily package/key required (pip install tavily-python, set TAVILY_API_KEY)")
 
     bot = samcodes(
         research_reports_per_question=1,

@@ -1,5 +1,5 @@
-# A forecasting bot using top OpenRouter models for reasoning,
-# with research powered by NewsAPI and direct web scraping.
+# A forecasting bot using Vultr Serverless Inference for reasoning,
+# with research powered by AskNews, Tavily, and NewsAPI.
 # This script combines robust, paginated data fetching with multi-tournament processing.
 
 import asyncio
@@ -15,9 +15,11 @@ import uuid
 import dotenv
 import numpy as np
 import requests
-from bs4 import BeautifulSoup
 from newsapi import NewsApiClient
-from openai import AsyncOpenAI  # Used to connect to OpenRouter's compatible API
+from openai import AsyncOpenAI
+
+from vultr_inference import VULTR_API_BASE, VULTR_API_KEY_ENV, VULTR_FORECAST_MODELS, get_vultr_api_key
+from research_sources import build_plain_research_query, gather_research_sections
 
 dotenv.load_dotenv()
 
@@ -39,7 +41,7 @@ RUN_ID = str(uuid.uuid4())  # Generate a unique ID for this script run
 
 # --- Environment Variables & API Keys ---
 METACULUS_TOKEN = os.getenv("METACULUS_TOKEN")
-OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
+VULTR_INFERENCE_API_KEY = get_vultr_api_key()
 NEWSAPI_API_KEY = os.getenv("NEWSAPI_API_KEY")
 
 # --- API Clients & URLs ---
@@ -48,10 +50,8 @@ AUTH_HEADERS = {"Authorization": f"Token {METACULUS_TOKEN}"}
 API_V1_BASE_URL = "https://www.metaculus.com/api"  # For submitting predictions/comments
 API_V2_BASE_URL = "https://www.metaculus.com/api2"  # For fetching questions
 
-# --- OpenRouter Configuration ---
-OPENROUTER_MODELS = ["openai/gpt-4", "openai/gpt-4o"]
-APP_URL = "https://github.com/your-repo/forecaster"  # For OpenRouter headers
-APP_TITLE = "Metaculus Forecasting Bot"  # For OpenRouter headers
+# --- Vultr Serverless Inference Configuration ---
+VULTR_MODELS = VULTR_FORECAST_MODELS
 
 # --- Tournament & Question IDs ---
 # A list of tournament slugs to process
@@ -133,9 +133,9 @@ CONCURRENT_REQUESTS_LIMIT = 5
 llm_rate_limiter = asyncio.Semaphore(CONCURRENT_REQUESTS_LIMIT)
 
 async def call_llm(prompt: str, model: str, temperature: float = 0.3) -> str:
-    if not OPENROUTER_API_KEY:
-        raise ValueError("OPENROUTER_API_KEY is not set.")
-    client = AsyncOpenAI(base_url="https://openrouter.ai/api/v1", api_key=OPENROUTER_API_KEY)
+    if not VULTR_INFERENCE_API_KEY:
+        raise ValueError(f"{VULTR_API_KEY_ENV} is not set.")
+    client = AsyncOpenAI(base_url=VULTR_API_BASE, api_key=VULTR_INFERENCE_API_KEY)
 
     async with llm_rate_limiter:
         try:
@@ -143,38 +143,14 @@ async def call_llm(prompt: str, model: str, temperature: float = 0.3) -> str:
                 model=model,
                 messages=[{"role": "user", "content": prompt}],
                 temperature=temperature, stream=False,
-                extra_headers={"HTTP-Referer": APP_URL, "X-Title": APP_TITLE}
             )
             answer = response.choices[0].message.content
             if answer is None:
                 raise ValueError("No answer returned from LLM")
             return answer
         except Exception as e:
-            logger.error(f"[OpenRouter] Error calling LLM ({model}): {e}")
+            logger.error(f"[Vultr Inference] Error calling LLM ({model}): {e}")
             raise
-
-
-def perform_web_scrape(query: str) -> str:
-    logger.info(f"[Web Scraper] Searching for: {query}")
-    try:
-        search_url = f"https://html.duckduckgo.com/html/?q={requests.utils.quote(query)}"
-        headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/58.0.3029.110 Safari/537.36'}
-        response = requests.get(search_url, headers=headers, timeout=10)
-        response.raise_for_status()
-        soup = BeautifulSoup(response.text, 'html.parser')
-        top_result = soup.find('a', class_='result__a')
-        if not top_result or 'href' not in top_result.attrs:
-            return "Web scraping found no clear top result."
-        page_url = top_result['href']
-        logger.info(f"[Web Scraper] Scraping content from: {page_url}")
-        page_response = requests.get(page_url, headers=headers, timeout=10)
-        page_response.raise_for_status()
-        page_soup = BeautifulSoup(page_response.text, 'html.parser')
-        paragraphs = page_soup.find_all('p')
-        content = ' '.join([p.get_text() for p in paragraphs[:5]])
-        return f"Web Scrape Summary:\n- {content[:1500]}..."
-    except Exception as e:
-        return f"Web scraping failed: {e}"
 
 
 def call_newsapi(question: str) -> str:
@@ -193,11 +169,15 @@ def call_newsapi(question: str) -> str:
         return f"NewsAPI search failed: {e}"
 
 
-def run_research(question: str) -> str:
+def run_research(question: str, background: str = "") -> str:
     logger.info(f"--- Running Research for: {question} ---")
-    scrape_results = perform_web_scrape(question)
+    query = build_plain_research_query(question, background)
+    research = gather_research_sections(query)
+
     news_results = call_newsapi(question)
-    research = f"{scrape_results}\n\n{news_results}"
+    if news_results and "not performed" not in news_results.lower():
+        research = f"{research}\n\n--- NEWSAPI ---\n{news_results}"
+
     logger.info(f"--- Research Complete ---\n{research[:300]}...\n--------------------")
     return research
 
@@ -223,7 +203,7 @@ def extract_probability_from_response(forecast_text: str) -> float:
 
 async def get_binary_llm_prediction(question_details: dict, num_runs: int) -> tuple[float, str]:
     title = question_details["title"]
-    summary_report = run_research(title)
+    summary_report = run_research(title, question_details.get("description", ""))
     content = BINARY_PROMPT_TEMPLATE.format(
         title=title, today=datetime.datetime.now().strftime("%Y-%m-%d"),
         background=question_details.get("description", ""),
@@ -237,7 +217,7 @@ async def get_binary_llm_prediction(question_details: dict, num_runs: int) -> tu
         comment = f"Model: {model}\nExtracted Probability: {probability}%\n\nLLM's Answer:\n{rationale}"
         return probability, comment
 
-    tasks = [get_rationale_and_prob(content, OPENROUTER_MODELS[i % len(OPENROUTER_MODELS)]) for i in range(num_runs)]
+    tasks = [get_rationale_and_prob(content, VULTR_MODELS[i % len(VULTR_MODELS)]) for i in range(num_runs)]
     results = await asyncio.gather(*tasks)
     
     probabilities = [r[0] for r in results]
@@ -323,6 +303,8 @@ async def main():
     logger.info("--- Starting Unified Forecasting Bot ---")
     if not METACULUS_TOKEN:
         raise ValueError("METACULUS_TOKEN environment variable not set.")
+    if not VULTR_INFERENCE_API_KEY:
+        raise ValueError(f"{VULTR_API_KEY_ENV} environment variable not set.")
 
     all_questions = []
     for tid in TOURNAMENT_IDS:
