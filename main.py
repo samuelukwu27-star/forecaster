@@ -51,6 +51,18 @@ from forecasting_tools import (
     clean_indents,
     structure_output,
 )
+from forecasting_tools.ai_models.general_llm import GeneralLlm
+
+from vultr_inference import (
+    VULTR_API_KEY_ENV,
+    VULTR_MODEL_PARSER,
+    VULTR_MODEL_PRIMARY,
+    VULTR_MODEL_RESEARCH,
+    VULTR_MODEL_RESEARCH_ALT,
+    VULTR_MODEL_SECONDARY,
+    get_vultr_api_key,
+    vultr_llm,
+)
 
 # ============================================================
 # Helpers: robust stats + parsing
@@ -412,17 +424,17 @@ class samcodes(ForecastBot):
     _concurrency_limiter = asyncio.Semaphore(_max_concurrent_questions)
     _structure_output_validation_samples = 2
 
-    def _llm_config_defaults(self) -> Dict[str, str]:
-        defaults = super()._llm_config_defaults()
-        defaults.update({
-            "researcher": "openrouter/openai/gpt-oss-120b",
-            "researcher_search": "openrouter/openrouter/openai/gpt-oss-120b:online",
-            "researcher_reasoning": "openrouter/openai/gpt-oss-120b:online",
-            "forecaster_gpt": "openrouter/free",
-            "forecaster_claude": "openrouter/openrouter/openai/gpt-oss-120b",
-            "parser": "openrouter/openai/gpt-oss-120b",
-        })
-        return defaults
+    def _llm_config_defaults(self) -> Dict[str, str | GeneralLlm | None]:
+        return {
+            "default": vultr_llm(VULTR_MODEL_PRIMARY, temperature=0.3),
+            "summarizer": vultr_llm(VULTR_MODEL_PARSER, temperature=0.3),
+            "researcher": vultr_llm(VULTR_MODEL_RESEARCH, temperature=0.1),
+            "researcher_search": vultr_llm(VULTR_MODEL_RESEARCH, temperature=0.1),
+            "researcher_reasoning": vultr_llm(VULTR_MODEL_RESEARCH_ALT, temperature=0.2),
+            "forecaster_gpt": vultr_llm(VULTR_MODEL_PRIMARY, temperature=0.3),
+            "forecaster_claude": vultr_llm(VULTR_MODEL_SECONDARY, temperature=0.3),
+            "parser": vultr_llm(VULTR_MODEL_PARSER, temperature=0.3),
+        }
 
     def __init__(
         self,
@@ -572,38 +584,38 @@ class samcodes(ForecastBot):
                     logger.error(f"Tavily research failed: {e}")
                     return f"[Tavily error: {str(e)}]"
 
-            async def get_openrouter_gpt55_search() -> str:
+            async def get_vultr_research_summary() -> str:
                 try:
                     prompt = clean_indents(f"""
-                        You are an online research assistant with access to OpenRouter GPT-5.5.
-                        Perform a concise, up-to-date search summary for the following query:
+                        You are a research assistant synthesizing evidence for forecasting.
+                        Summarize the most relevant recent findings for the following query:
                         {query}
 
                         Provide the most relevant recent findings, include short evidence snippets,
                         and cite any sources or URLs when available.
                     """)
                     result = await self._invoke_llm("researcher", prompt)
-                    return result.strip() or "[OpenRouter GPT-5.5 search returned no content]"
+                    return result.strip() or "[Vultr research summary returned no content]"
                 except Exception as e:
-                    logger.error(f"OpenRouter GPT-5.5 research failed: {e}")
-                    return f"[OpenRouter GPT-5.5 error: {str(e)}]"
+                    logger.error(f"Vultr research summary failed: {e}")
+                    return f"[Vultr research summary error: {str(e)}]"
 
-            async def get_sonar_pro_search() -> str:
+            async def get_vultr_search_summary() -> str:
                 try:
                     prompt = clean_indents(f"""
                         You are a web research assistant.
-                        Search for the most relevant and recent information about this query:
+                        Summarize the most relevant and recent information about this query:
                         {query}
 
                         Provide a concise summary of findings and point to any useful evidence.
                     """)
                     result = await self._invoke_llm("researcher_search", prompt)
-                    return result.strip() or "[Sonar Pro Search returned no content]"
+                    return result.strip() or "[Vultr search summary returned no content]"
                 except Exception as e:
-                    logger.error(f"Sonar Pro Search failed: {e}")
-                    return f"[Sonar Pro Search error: {str(e)}]"
+                    logger.error(f"Vultr search summary failed: {e}")
+                    return f"[Vultr search summary error: {str(e)}]"
 
-            async def get_sonar_reasoning_pro() -> str:
+            async def get_vultr_reasoning_summary() -> str:
                 try:
                     prompt = clean_indents(f"""
                         You are a reasoning-focused research assistant.
@@ -613,26 +625,26 @@ class samcodes(ForecastBot):
                         Include relevant evidence, key points, and any useful interpretations.
                     """)
                     result = await self._invoke_llm("researcher_reasoning", prompt)
-                    return result.strip() or "[Sonar Reasoning Pro returned no content]"
+                    return result.strip() or "[Vultr reasoning summary returned no content]"
                 except Exception as e:
-                    logger.error(f"Sonar Reasoning Pro failed: {e}")
-                    return f"[Sonar Reasoning Pro error: {str(e)}]"
+                    logger.error(f"Vultr reasoning summary failed: {e}")
+                    return f"[Vultr reasoning summary error: {str(e)}]"
 
-            asknews_summary, tavily_summary, openrouter_summary, sonar_search_summary, sonar_reasoning_summary = await asyncio.gather(
+            asknews_summary, tavily_summary, vultr_research_summary, vultr_search_summary, vultr_reasoning_summary = await asyncio.gather(
                 get_asknews_summary(),
                 get_tavily_summary(),
-                get_openrouter_gpt55_search(),
-                get_sonar_pro_search(),
-                get_sonar_reasoning_pro(),
+                get_vultr_research_summary(),
+                get_vultr_search_summary(),
+                get_vultr_reasoning_summary(),
             )
 
             return (
                 f"{financial_data}"
                 f"--- LIVE NEWS (as of {today_str}) ---\n{asknews_summary}\n\n"
                 f"--- WEB SEARCH SNIPPETS (TAVILY) ---\n{tavily_summary}\n\n"
-                f"--- OPENROUTER GPT-5.5 SEARCH ---\n{openrouter_summary}\n\n"
-                f"--- SONAR PRO SEARCH ---\n{sonar_search_summary}\n\n"
-                f"--- SONAR REASONING PRO ---\n{sonar_reasoning_summary}\n"
+                f"--- VULTR RESEARCH ({VULTR_MODEL_RESEARCH}) ---\n{vultr_research_summary}\n\n"
+                f"--- VULTR SEARCH ({VULTR_MODEL_RESEARCH}) ---\n{vultr_search_summary}\n\n"
+                f"--- VULTR REASONING ({VULTR_MODEL_RESEARCH_ALT}) ---\n{vultr_reasoning_summary}\n"
             )
 
     # -----------------------------
@@ -651,7 +663,7 @@ class samcodes(ForecastBot):
                     break
                 logger.warning(f"[LLM retry] {model_name} attempt {attempt}: {exc}")
                 await asyncio.sleep(0.5 * attempt)
-        # [Retry] recover transient OpenRouter errors. I think this is right because temporary API timeouts are common.
+        # [Retry] recover transient Vultr inference errors.
         raise last_exc if last_exc is not None else RuntimeError("LLM invocation failed")
 
     async def _invoke_with_format_retry(self, model_name: str, prompt: str, format_spec: str) -> str:
@@ -1089,7 +1101,7 @@ if __name__ == "__main__":
 
     args = parser.parse_args()
 
-    if not os.getenv("OPENROUTER_API_KEY"): raise SystemExit("❌ OPENROUTER_API_KEY is required")
+    if not get_vultr_api_key(): raise SystemExit(f"❌ {VULTR_API_KEY_ENV} is required")
     if not TAVILY_AVAILABLE or not os.getenv("TAVILY_API_KEY"): raise SystemExit("❌ Tavily package/key required")
 
     bot = samcodes(

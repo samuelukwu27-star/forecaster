@@ -1,4 +1,4 @@
-# A forecasting bot using top OpenRouter models for reasoning,
+# A forecasting bot using Vultr Serverless Inference for reasoning,
 # with research powered by NewsAPI and direct web scraping.
 # This script combines robust, paginated data fetching with multi-tournament processing.
 
@@ -17,7 +17,9 @@ import numpy as np
 import requests
 from bs4 import BeautifulSoup
 from newsapi import NewsApiClient
-from openai import AsyncOpenAI  # Used to connect to OpenRouter's compatible API
+from openai import AsyncOpenAI
+
+from vultr_inference import VULTR_API_BASE, VULTR_API_KEY_ENV, VULTR_FORECAST_MODELS, get_vultr_api_key
 
 dotenv.load_dotenv()
 
@@ -39,7 +41,7 @@ RUN_ID = str(uuid.uuid4())  # Generate a unique ID for this script run
 
 # --- Environment Variables & API Keys ---
 METACULUS_TOKEN = os.getenv("METACULUS_TOKEN")
-OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
+VULTR_INFERENCE_API_KEY = get_vultr_api_key()
 NEWSAPI_API_KEY = os.getenv("NEWSAPI_API_KEY")
 
 # --- API Clients & URLs ---
@@ -48,10 +50,8 @@ AUTH_HEADERS = {"Authorization": f"Token {METACULUS_TOKEN}"}
 API_V1_BASE_URL = "https://www.metaculus.com/api"  # For submitting predictions/comments
 API_V2_BASE_URL = "https://www.metaculus.com/api2"  # For fetching questions
 
-# --- OpenRouter Configuration ---
-OPENROUTER_MODELS = ["openai/gpt-4", "openai/gpt-4o"]
-APP_URL = "https://github.com/your-repo/forecaster"  # For OpenRouter headers
-APP_TITLE = "Metaculus Forecasting Bot"  # For OpenRouter headers
+# --- Vultr Serverless Inference Configuration ---
+VULTR_MODELS = VULTR_FORECAST_MODELS
 
 # --- Tournament & Question IDs ---
 # A list of tournament slugs to process
@@ -133,9 +133,9 @@ CONCURRENT_REQUESTS_LIMIT = 5
 llm_rate_limiter = asyncio.Semaphore(CONCURRENT_REQUESTS_LIMIT)
 
 async def call_llm(prompt: str, model: str, temperature: float = 0.3) -> str:
-    if not OPENROUTER_API_KEY:
-        raise ValueError("OPENROUTER_API_KEY is not set.")
-    client = AsyncOpenAI(base_url="https://openrouter.ai/api/v1", api_key=OPENROUTER_API_KEY)
+    if not VULTR_INFERENCE_API_KEY:
+        raise ValueError(f"{VULTR_API_KEY_ENV} is not set.")
+    client = AsyncOpenAI(base_url=VULTR_API_BASE, api_key=VULTR_INFERENCE_API_KEY)
 
     async with llm_rate_limiter:
         try:
@@ -143,14 +143,13 @@ async def call_llm(prompt: str, model: str, temperature: float = 0.3) -> str:
                 model=model,
                 messages=[{"role": "user", "content": prompt}],
                 temperature=temperature, stream=False,
-                extra_headers={"HTTP-Referer": APP_URL, "X-Title": APP_TITLE}
             )
             answer = response.choices[0].message.content
             if answer is None:
                 raise ValueError("No answer returned from LLM")
             return answer
         except Exception as e:
-            logger.error(f"[OpenRouter] Error calling LLM ({model}): {e}")
+            logger.error(f"[Vultr Inference] Error calling LLM ({model}): {e}")
             raise
 
 
@@ -237,7 +236,7 @@ async def get_binary_llm_prediction(question_details: dict, num_runs: int) -> tu
         comment = f"Model: {model}\nExtracted Probability: {probability}%\n\nLLM's Answer:\n{rationale}"
         return probability, comment
 
-    tasks = [get_rationale_and_prob(content, OPENROUTER_MODELS[i % len(OPENROUTER_MODELS)]) for i in range(num_runs)]
+    tasks = [get_rationale_and_prob(content, VULTR_MODELS[i % len(VULTR_MODELS)]) for i in range(num_runs)]
     results = await asyncio.gather(*tasks)
     
     probabilities = [r[0] for r in results]
@@ -323,6 +322,8 @@ async def main():
     logger.info("--- Starting Unified Forecasting Bot ---")
     if not METACULUS_TOKEN:
         raise ValueError("METACULUS_TOKEN environment variable not set.")
+    if not VULTR_INFERENCE_API_KEY:
+        raise ValueError(f"{VULTR_API_KEY_ENV} environment variable not set.")
 
     all_questions = []
     for tid in TOURNAMENT_IDS:
