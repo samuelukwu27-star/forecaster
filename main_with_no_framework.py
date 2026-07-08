@@ -1,5 +1,5 @@
 # A forecasting bot using Vultr Serverless Inference for reasoning,
-# with research powered by NewsAPI and direct web scraping.
+# with research powered by AskNews, Tavily, and NewsAPI.
 # This script combines robust, paginated data fetching with multi-tournament processing.
 
 import asyncio
@@ -15,11 +15,11 @@ import uuid
 import dotenv
 import numpy as np
 import requests
-from bs4 import BeautifulSoup
 from newsapi import NewsApiClient
 from openai import AsyncOpenAI
 
 from vultr_inference import VULTR_API_BASE, VULTR_API_KEY_ENV, VULTR_FORECAST_MODELS, get_vultr_api_key
+from research_sources import build_plain_research_query, gather_research_sections
 
 dotenv.load_dotenv()
 
@@ -153,29 +153,6 @@ async def call_llm(prompt: str, model: str, temperature: float = 0.3) -> str:
             raise
 
 
-def perform_web_scrape(query: str) -> str:
-    logger.info(f"[Web Scraper] Searching for: {query}")
-    try:
-        search_url = f"https://html.duckduckgo.com/html/?q={requests.utils.quote(query)}"
-        headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/58.0.3029.110 Safari/537.36'}
-        response = requests.get(search_url, headers=headers, timeout=10)
-        response.raise_for_status()
-        soup = BeautifulSoup(response.text, 'html.parser')
-        top_result = soup.find('a', class_='result__a')
-        if not top_result or 'href' not in top_result.attrs:
-            return "Web scraping found no clear top result."
-        page_url = top_result['href']
-        logger.info(f"[Web Scraper] Scraping content from: {page_url}")
-        page_response = requests.get(page_url, headers=headers, timeout=10)
-        page_response.raise_for_status()
-        page_soup = BeautifulSoup(page_response.text, 'html.parser')
-        paragraphs = page_soup.find_all('p')
-        content = ' '.join([p.get_text() for p in paragraphs[:5]])
-        return f"Web Scrape Summary:\n- {content[:1500]}..."
-    except Exception as e:
-        return f"Web scraping failed: {e}"
-
-
 def call_newsapi(question: str) -> str:
     if not newsapi_client:
         logger.warning("[NewsAPI] NewsAPI key not set. Skipping news search.")
@@ -192,11 +169,15 @@ def call_newsapi(question: str) -> str:
         return f"NewsAPI search failed: {e}"
 
 
-def run_research(question: str) -> str:
+def run_research(question: str, background: str = "") -> str:
     logger.info(f"--- Running Research for: {question} ---")
-    scrape_results = perform_web_scrape(question)
+    query = build_plain_research_query(question, background)
+    research = gather_research_sections(query)
+
     news_results = call_newsapi(question)
-    research = f"{scrape_results}\n\n{news_results}"
+    if news_results and "not performed" not in news_results.lower():
+        research = f"{research}\n\n--- NEWSAPI ---\n{news_results}"
+
     logger.info(f"--- Research Complete ---\n{research[:300]}...\n--------------------")
     return research
 
@@ -222,7 +203,7 @@ def extract_probability_from_response(forecast_text: str) -> float:
 
 async def get_binary_llm_prediction(question_details: dict, num_runs: int) -> tuple[float, str]:
     title = question_details["title"]
-    summary_report = run_research(title)
+    summary_report = run_research(title, question_details.get("description", ""))
     content = BINARY_PROMPT_TEMPLATE.format(
         title=title, today=datetime.datetime.now().strftime("%Y-%m-%d"),
         background=question_details.get("description", ""),
