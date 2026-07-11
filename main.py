@@ -930,7 +930,7 @@ if __name__ == "__main__":
         "--tournament-ids",
         nargs="+",
         type=str,
-        default=["minibench", "33022", "market-pulse-26q2"],
+        default=["minibench", "33022", "market-pulse-26q3"],
     )
 
     parser.add_argument("--extremize", action="store_true", help="Enable extremization for Binary + MC probabilities")
