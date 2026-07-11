@@ -774,6 +774,35 @@ class samcodes(ForecastBot):
     # -----------------------------
     # Aggregation & EXTREMIZATION
     # -----------------------------
+    def _build_fallback_prediction(self, question: MetaculusQuestion) -> ReasonedPrediction[Any]:
+        self._inc_drop("all", "all_forecasters_failed")
+        if isinstance(question, BinaryQuestion):
+            return ReasonedPrediction(
+                prediction_value=0.5,
+                reasoning="[fallback] both forecasters failed; using neutral prior 0.5",
+            )
+
+        if isinstance(question, MultipleChoiceQuestion):
+            options = list(question.options)
+            probs = {opt: 1.0 / max(1, len(options)) for opt in options}
+            predicted_options_list = [PredictedOption(option_name=opt, probability=float(prob)) for opt, prob in probs.items()]
+            return ReasonedPrediction(
+                prediction_value=PredictedOptionList(predicted_options=predicted_options_list),
+                reasoning="[fallback] both forecasters failed; using uniform option probabilities",
+            )
+
+        if isinstance(question, NumericQuestion):
+            lower = float(question.lower_bound) if question.lower_bound is not None else 0.0
+            upper = float(question.upper_bound) if question.upper_bound is not None else 100.0
+            mid = (lower + upper) / 2.0
+            dist = NumericDistribution.from_question([Percentile(value=mid, percentile=0.5)], question)
+            return ReasonedPrediction(
+                prediction_value=dist,
+                reasoning="[fallback] both forecasters failed; using midpoint distribution",
+            )
+
+        return ReasonedPrediction(prediction_value=None, reasoning="[fallback] both forecasters failed; no supported fallback for this question type")
+
     async def _make_prediction(self, question: MetaculusQuestion, research: str):
         async with self._concurrency_limiter:
             preds: List[Any] = []
@@ -796,7 +825,10 @@ class samcodes(ForecastBot):
                 reasonings.append("[CLAUDE_CHECKER]\n" + cl_pred.reasoning)
             except Exception as e: logger.error(f"Claude checker failed: {e}")
 
-            if not preds: raise RuntimeError("All forecasters failed.")
+            if not preds:
+                logger.warning("All forecasters failed; using fallback prediction.")
+                return self._build_fallback_prediction(question)
+
             w_gpt, w_claude = 0.70, 0.30
             use_median_33022 = self._active_tournament == "33022"
 
