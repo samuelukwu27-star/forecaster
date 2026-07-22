@@ -108,6 +108,22 @@ def safe_float(x: Any, default: Optional[float] = 0.0) -> Optional[float]:
     except Exception:
         return default
 
+def two_point_fallback(lower, upper):
+    """Return >=2 percentiles so NumericDistribution validation (>=2 required) never fails.
+
+    Newer forecasting_tools rejects a NumericDistribution built from a single
+    percentile. Use a spread around the [lower, upper] range instead of one point.
+    """
+    lo_b = float(lower) if lower is not None else 0.0
+    hi_b = float(upper) if upper is not None else 100.0
+    span = hi_b - lo_b
+    lo = lo_b + span * 0.25
+    hi = lo_b + span * 0.75
+    if hi <= lo:  # degenerate/zero-width bounds guard
+        hi = lo + max(abs(lo), 1.0) * 1e-6
+    return [Percentile(value=lo, percentile=0.25), Percentile(value=hi, percentile=0.75)]
+
+
 def normalize_percentile(p: Any) -> float:
     perc = safe_float(p, default=0.5)
     if perc is None: return 0.5
@@ -568,7 +584,7 @@ class samcodes(ForecastBot):
                 if val is not None:
                     perc = normalize_percentile(getattr(p, "percentile", 0.5))
                     clean_percentiles.append(Percentile(value=float(val), percentile=float(perc)))
-            if clean_percentiles:
+            if len(clean_percentiles) >= 2:
                 clean_percentiles.sort(key=lambda x: float(x.percentile))
                 for i in range(1, len(clean_percentiles)):
                     if clean_percentiles[i].value < clean_percentiles[i - 1].value:
@@ -583,6 +599,9 @@ class samcodes(ForecastBot):
             return None
 
         pts = sorted([Percentile(percentile=pt, value=float(extracted[pt])) for pt in targets if pt in extracted], key=lambda x: float(x.percentile))
+        if len(pts) < 2:
+            self._inc_drop(model_tag, "too_few_percentiles_numeric")
+            return None
         for i in range(1, len(pts)):
             if pts[i].value < pts[i - 1].value: pts[i].value = pts[i - 1].value
 
@@ -761,9 +780,9 @@ class samcodes(ForecastBot):
 
         if dist is None:
             self._inc_drop(model_tag, "invalid_values_numeric")
-            l = float(question.lower_bound) if question.lower_bound is not None else 0.0
-            u = float(question.upper_bound) if question.upper_bound is not None else 100.0
-            dist = NumericDistribution.from_question([Percentile(value=(l+u)/2.0, percentile=0.5)], question)
+            dist = NumericDistribution.from_question(
+                two_point_fallback(question.lower_bound, question.upper_bound), question
+            )
 
         return ReasonedPrediction(prediction_value=dist, reasoning=raw)
 
@@ -792,10 +811,9 @@ class samcodes(ForecastBot):
             )
 
         if isinstance(question, NumericQuestion):
-            lower = float(question.lower_bound) if question.lower_bound is not None else 0.0
-            upper = float(question.upper_bound) if question.upper_bound is not None else 100.0
-            mid = (lower + upper) / 2.0
-            dist = NumericDistribution.from_question([Percentile(value=mid, percentile=0.5)], question)
+            dist = NumericDistribution.from_question(
+                two_point_fallback(question.lower_bound, question.upper_bound), question
+            )
             return ReasonedPrediction(
                 prediction_value=dist,
                 reasoning="[fallback] both forecasters failed; using midpoint distribution",
@@ -1005,3 +1023,4 @@ if __name__ == "__main__":
     except Exception as e:
         logger.error(f"❌ Fatal error: {e}")
         raise SystemExit(1)
+
