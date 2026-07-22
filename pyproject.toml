@@ -13,7 +13,7 @@ requests = "^2.32.3"
 asknews = "^0.11.2"
 numpy = "^2.3.0"
 python-dotenv = "^1.0.1"
-forecasting-tools = "^0.2.54"
+forecasting-tools = "0.2.54"
 beautifulsoup4 = "^4.13.5"
 newsapi-python = "^0.2.7"
 tavily-python = "^0.7.12"
@@ -27,3 +27,4 @@ ipykernel = "^6.29.5"
 [build-system]
 requires = ["poetry-core"]
 build-backend = "poetry.core.masonry.api"
+
